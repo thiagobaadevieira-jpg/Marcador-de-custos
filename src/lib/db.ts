@@ -43,7 +43,6 @@ export async function createExpense(
       name: data.name,
       value: data.value,
       note: data.note ?? null,
-      attachment_url: data.attachmentUrl ?? null,
       expense_date: data.expenseDate ?? new Date().toISOString().slice(0, 10),
     })
     .select()
@@ -63,7 +62,6 @@ export async function updateExpense(
       name: data.name,
       value: data.value,
       note: data.note ?? null,
-      attachment_url: data.attachmentUrl ?? null,
       expense_date: data.expenseDate,
     })
     .eq('id', id);

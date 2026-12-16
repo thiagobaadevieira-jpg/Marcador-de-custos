@@ -1804,7 +1804,7 @@ const ExpenseModal = ({ isOpen, onClose, expense, onSave, categories }: {
   isOpen: boolean,
   onClose: () => void,
   expense?: Expense | null,
-  onSave: (expense: Omit<Expense, 'id' | 'userId' | 'createdAt'> & { id?: string }) => void,
+  onSave: (expense: Omit<Expense, 'id' | 'userId' | 'createdAt'> & { id?: string }) => void | Promise<void>,
   categories: Category[]
 }) => {
   const todayISO = new Date().toISOString().slice(0, 10);
@@ -1815,6 +1815,7 @@ const ExpenseModal = ({ isOpen, onClose, expense, onSave, categories }: {
   const [expenseDate, setExpenseDate] = useState(expense?.expenseDate || todayISO);
   const [isCategoryDropdownOpen, setIsCategoryDropdownOpen] = useState(false);
   const [formError, setFormError] = useState<string | null>(null);
+  const [saving, setSaving] = useState(false);
   const sheetRef = useRef<HTMLDivElement>(null);
 
   // Teclado virtual: sobe o sheet acima do teclado e limita a altura ao espaço
@@ -1868,7 +1869,7 @@ const ExpenseModal = ({ isOpen, onClose, expense, onSave, categories }: {
 
   const selectedCategory = categories.find(c => c.name === category) || categories[0] || { name: 'Outros', color: '#94a3b8' };
 
-  const handleSave = () => {
+  const handleSave = async () => {
     if (!name.trim() || !value) {
       setFormError(
         !name.trim() && !value ? 'Preencha a descrição e o valor.'
@@ -1877,15 +1878,25 @@ const ExpenseModal = ({ isOpen, onClose, expense, onSave, categories }: {
       );
       return;
     }
-    onSave({
-      id: expense?.id,
-      name,
-      value: parseFloat(value),
-      note,
-      category,
-      expenseDate,
-    });
-    onClose();
+
+    setSaving(true);
+    setFormError(null);
+    try {
+      await onSave({
+        id: expense?.id,
+        name,
+        value: Number(value.replace(',', '.')),
+        note,
+        category,
+        expenseDate,
+      });
+      onClose();
+    } catch (error) {
+      console.error('Falha ao salvar lançamento:', error);
+      setFormError('Não foi possível cadastrar o lançamento. Verifique sua conexão e tente novamente.');
+    } finally {
+      setSaving(false);
+    }
   };
 
   useLockBodyScroll(isOpen);
@@ -2033,9 +2044,10 @@ const ExpenseModal = ({ isOpen, onClose, expense, onSave, categories }: {
 
               <button
                 onClick={handleSave}
-                className="w-full h-20 btn-gradient text-white font-black rounded-3xl text-xl shadow-blue-500/40 mt-4 active:scale-95 transition-all"
+                disabled={saving}
+                className="w-full h-20 btn-gradient text-white font-black rounded-3xl text-xl shadow-blue-500/40 mt-4 active:scale-95 transition-all disabled:opacity-50 disabled:cursor-not-allowed disabled:active:scale-100"
               >
-                {expense ? "Salvar Alterações" : "Confirmar Lançamento"}
+                {saving ? "Salvando..." : expense ? "Salvar Alterações" : "Confirmar Lançamento"}
               </button>
             </div>
       </div>
@@ -2367,6 +2379,19 @@ const ptBRMonths = [
   { value: "11", label: "Dezembro" }
 ];
 
+const isTransientWriteError = (error: unknown) => {
+  const candidate = error as { code?: string; status?: number; name?: string; message?: string } | null;
+  const message = `${candidate?.name ?? ''} ${candidate?.message ?? ''}`.toLowerCase();
+
+  // PostgREST/Postgres errors (RLS, schema, constraints) are permanent for this
+  // attempt and must be shown to the user instead of being hidden in the offline queue.
+  if (candidate?.code || (typeof candidate?.status === 'number' && candidate.status >= 400)) {
+    return candidate?.status === 408 || candidate?.status === 429 || candidate.status >= 500;
+  }
+
+  return /network|fetch|offline|timeout|timed out|abort|load failed|failed to fetch/.test(message);
+};
+
 const DashboardScreen = ({ user, onLogout, onProfileUpdate, theme, onToggleTheme }: { user: User, onLogout: () => void, onProfileUpdate: (u: User) => void, theme: 'dark' | 'light', onToggleTheme: () => void }) => {
   // Snapshot-first: hidrata com os dados do último acesso (abertura instantânea,
   // inclusive offline); a rede atualiza por baixo quando responder
@@ -2609,9 +2634,15 @@ const DashboardScreen = ({ user, onLogout, onProfileUpdate, theme, onToggleTheme
     try {
       const created = await db.createExpense({ ...expenseData, userId: user.id });
       setExpenses(prev => [created, ...prev]);
-    } catch {
-      // Falha de rede no salvar → não perde o lançamento, vai para a fila
-      await enqueue();
+    } catch (error) {
+      console.error('Falha ao cadastrar lançamento:', error);
+      // Só coloca na fila quando a falha é transitória. Erros de RLS, schema ou
+      // validação precisam chegar ao formulário para não parecer que foi salvo.
+      if (isTransientWriteError(error)) {
+        await enqueue();
+        return;
+      }
+      throw error;
     }
   }, [user.id]);
 
