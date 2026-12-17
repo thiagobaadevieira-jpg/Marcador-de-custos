@@ -2560,16 +2560,31 @@ const DashboardScreen = ({ user, onLogout, onProfileUpdate, theme, onToggleTheme
 
   useEffect(() => {
     if (!isOnline) return;
-    flushQueue(user.id)
-      .then((synced) => {
+
+    let syncing = false;
+    const syncPending = async () => {
+      // Evita duas tentativas simultâneas quando a rede está instável.
+      if (syncing) return;
+      syncing = true;
+      try {
+        const synced = await flushQueue(user.id);
         if (synced > 0) {
           // Troca os itens offline pelos registros reais do servidor
-          Promise.all([db.getExpenses(), getQueuedAsExpenses()])
-            .then(([fresh, queued]) => setExpenses([...queued, ...fresh]))
-            .catch(() => {});
+          const [fresh, queued] = await Promise.all([db.getExpenses(), getQueuedAsExpenses()]);
+          setExpenses([...queued, ...fresh]);
         }
-      })
-      .catch(() => {});
+      } catch {
+        // A fila permanece no aparelho e será tentada novamente abaixo.
+      } finally {
+        syncing = false;
+      }
+    };
+
+    void syncPending();
+    // navigator.onLine nem sempre muda quando o Wi-Fi está conectado sem
+    // internet. A tentativa periódica cobre esse caso sem prender a tela.
+    const retryTimer = window.setInterval(() => { void syncPending(); }, 30_000);
+    return () => window.clearInterval(retryTimer);
   }, [isOnline, user.id]);
 
   // Esconde header ao rolar para baixo, só volta quando chega no topo

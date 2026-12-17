@@ -3,6 +3,38 @@ import type { User, Expense } from '../types';
 
 export type Category = { id?: string; name: string; color: string; initials: string };
 
+// Uma conexão pode continuar sendo reportada como "online" pelo navegador
+// mesmo sem conseguir chegar ao Supabase (sinal fraco, DNS, portal cativo,
+// troca de rede etc.). Sem limite, o formulário ficava preso em "Salvando...".
+const SUPABASE_REQUEST_TIMEOUT_MS = 12_000;
+
+export class SupabaseRequestTimeoutError extends Error {
+  constructor() {
+    super('A conexão demorou mais que o esperado para responder.');
+    this.name = 'SupabaseRequestTimeoutError';
+  }
+}
+
+async function withSupabaseTimeout<T>(
+  request: (signal: AbortSignal) => Promise<T>
+): Promise<T> {
+  const controller = new AbortController();
+  let timeoutId: ReturnType<typeof setTimeout> | undefined;
+  const requestPromise = Promise.resolve().then(() => request(controller.signal));
+  const timeoutPromise = new Promise<never>((_, reject) => {
+    timeoutId = setTimeout(() => {
+      controller.abort();
+      reject(new ExpenseWriteTimeoutError());
+    }, SUPABASE_REQUEST_TIMEOUT_MS);
+  });
+
+  try {
+    return await Promise.race([requestPromise, timeoutPromise]);
+  } finally {
+    if (timeoutId !== undefined) clearTimeout(timeoutId);
+  }
+}
+
 // ─── Expenses ───────────────────────────────────────────────────────────────
 
 function rowToExpense(row: Record<string, unknown>): Expense {
@@ -24,10 +56,11 @@ function rowToExpense(row: Record<string, unknown>): Expense {
 }
 
 export async function getExpenses(): Promise<Expense[]> {
-  const { data, error } = await supabase
+  const { data, error } = await withSupabaseTimeout(async (signal) => supabase
     .from('expenses')
     .select('*')
-    .order('created_at', { ascending: false });
+    .order('created_at', { ascending: false })
+    .abortSignal(signal));
   if (error) throw error;
   return (data ?? []).map(rowToExpense);
 }
@@ -35,7 +68,7 @@ export async function getExpenses(): Promise<Expense[]> {
 export async function createExpense(
   data: Omit<Expense, 'id' | 'createdAt'>
 ): Promise<Expense> {
-  const { data: row, error } = await supabase
+  const { data: row, error } = await withSupabaseTimeout(async (signal) => supabase
     .from('expenses')
     .insert({
       user_id: data.userId,
@@ -46,7 +79,8 @@ export async function createExpense(
       expense_date: data.expenseDate ?? new Date().toISOString().slice(0, 10),
     })
     .select()
-    .single();
+    .abortSignal(signal)
+    .single());
   if (error) throw error;
   return rowToExpense(row);
 }
@@ -55,7 +89,7 @@ export async function updateExpense(
   id: string,
   data: Partial<Omit<Expense, 'id' | 'userId' | 'createdAt'>>
 ): Promise<void> {
-  const { error } = await supabase
+  const { error } = await withSupabaseTimeout(async (signal) => supabase
     .from('expenses')
     .update({
       category: data.category,
@@ -64,7 +98,8 @@ export async function updateExpense(
       note: data.note ?? null,
       expense_date: data.expenseDate,
     })
-    .eq('id', id);
+    .abortSignal(signal)
+    .eq('id', id));
   if (error) throw error;
 }
 
@@ -96,10 +131,11 @@ function rowToCategory(row: Record<string, unknown>): Category {
 }
 
 export async function getCategories(): Promise<Category[]> {
-  const { data, error } = await supabase
+  const { data, error } = await withSupabaseTimeout(async (signal) => supabase
     .from('categories')
     .select('*')
-    .order('created_at', { ascending: true });
+    .order('created_at', { ascending: true })
+    .abortSignal(signal));
   if (error) throw error;
   return (data ?? []).map(rowToCategory);
 }
@@ -133,7 +169,10 @@ export async function deleteCategory(id: string): Promise<void> {
 // ─── User profiles ───────────────────────────────────────────────────────────
 
 export async function getUsers(): Promise<User[]> {
-  const { data, error } = await supabase.from('user_profiles').select('*');
+  const { data, error } = await withSupabaseTimeout(async (signal) => supabase
+    .from('user_profiles')
+    .select('*')
+    .abortSignal(signal));
   if (error) throw error;
   return (data ?? []).map(row => ({
     id: row.id as string,
@@ -201,11 +240,12 @@ export type AppSettings = {
 };
 
 export async function getAppSettings(): Promise<AppSettings> {
-  const { data, error } = await supabase
+  const { data, error } = await withSupabaseTimeout(async (signal) => supabase
     .from('app_settings')
     .select('notification_title, notification_message')
     .eq('id', APP_SETTINGS_ID)
-    .single();
+    .abortSignal(signal)
+    .single());
   if (error || !data) {
     return {
       notificationTitle: 'Controle de Gastos',
