@@ -3,7 +3,7 @@ import { motion, AnimatePresence } from "@/src/lib/motion-stub";
 import { DollarSign, Bell, Plus, Zap, LayoutDashboard, CalendarDays, ArrowLeft, ChevronRight, List, LogOut, Search, Filter, Camera, X, ChevronDown, Settings, Trash2, Menu, Edit2, AlertCircle, Download, User as UserIcon, Check, Sun, Moon, RefreshCw } from "lucide-react";
 import { cn, formatCurrency } from "@/src/lib/utils";
 import { User, Expense } from "@/src/types";
-import { supabase } from "@/src/lib/supabase";
+import { AuthWaitTimeout, clearLocalAuthSession, hasLocalAuthSession, supabase, waitForAuth } from "@/src/lib/supabase";
 import * as db from "@/src/lib/db";
 import type { Category } from "@/src/lib/db";
 import { queueExpense, flushQueue, saveSnapshot, loadSnapshot, getQueuedAsExpenses, saveCachedProfile, loadCachedProfile, clearCachedProfile } from "@/src/lib/offline";
@@ -1729,25 +1729,39 @@ const ProfileModal = ({ isOpen, onClose, user, email, onSaved }: ProfileModalPro
 
 // --- Login Screen ---
 
-const LoginScreen = () => {
+const LoginScreen = ({ onAttempt }: { onAttempt: () => void }) => {
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
   const [error, setError] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
 
+  const signingIn = useRef(false);
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (signingIn.current) return;
+    signingIn.current = true;
+    onAttempt();
     setError(null);
     setLoading(true);
     try {
-      const { error: signInError } = await supabase.auth.signInWithPassword({ email, password });
+      const { data, error: signInError } = await waitForAuth(supabase.auth.signInWithPassword({ email: email.trim(), password }));
       if (signInError) throw signInError;
-      // onAuthStateChange no App detecta SIGNED_IN e chama setCurrentUser
+      if (!data.session?.user) throw new Error('Missing session');
     } catch (err: unknown) {
-      const msg = err instanceof Error ? err.message : 'Erro desconhecido';
-      if (msg.includes('Invalid login')) setError('Email ou senha incorretos.');
-      else setError(msg);
+      const e = err as { code?: string; status?: number; name?: string; message?: string } | null;
+      if (e?.code === 'invalid_credentials' || /^invalid login credentials\.?$/i.test(e?.message ?? '')) {
+        setError('E-mail ou senha incorretos.');
+      } else if (e?.code === 'email_not_confirmed') {
+        setError('Confirme seu e-mail antes de entrar.');
+      } else if (e?.status === 429) {
+        setError('Muitas tentativas. Aguarde um pouco para tentar novamente.');
+      } else if (err instanceof AuthWaitTimeout || e?.name === 'AuthRetryableFetchError' || e?.status === 0 || (e?.status ?? 0) >= 500) {
+        setError('O serviço de login não respondeu. Tente novamente.');
+      } else {
+        setError('Não foi possível entrar agora. Tente novamente.');
+      }
     } finally {
+      signingIn.current = false;
       setLoading(false);
     }
   };
@@ -1783,7 +1797,7 @@ const LoginScreen = () => {
             />
           </div>
           {error && (
-            <p className="text-red-400 text-xs font-bold text-left px-1">{error}</p>
+            <p role="alert" className="text-red-400 text-xs font-bold text-left px-1">{error}</p>
           )}
           <button
             type="submit"
@@ -3974,6 +3988,9 @@ const DashboardScreen = ({ user, onLogout, onProfileUpdate, theme, onToggleTheme
 export default function App() {
   const [currentUser, setCurrentUser] = useState<User | null>(null);
   const [authLoading, setAuthLoading] = useState(true);
+  const loggingOut = useRef(false);
+  const blockedAfterLogout = useRef(false);
+  const activeUserId = useRef<string | null>(null);
   const [theme, setTheme] = useState<'dark' | 'light'>(() =>
     localStorage.getItem('theme') === 'light' ? 'light' : 'dark'
   );
@@ -3989,96 +4006,76 @@ export default function App() {
     setTheme(t => (t === 'light' ? 'dark' : 'light'));
   }, []);
 
-  // Retorna null quando o perfil não pôde ser carregado (inexistente OU falha de
-  // rede) — o chamador decide o fallback. NUNCA inventar um usuário sem restrição
-  // aqui: perderia o allowedCategories e vazaria categorias offline.
-  async function loadUserProfile(userId: string, sessionEmail: string = ''): Promise<User | null> {
-    const profile = await db.getUserProfile(userId);
-    if (!profile) return null;
-    const full = { ...profile, email: sessionEmail };
-    saveCachedProfile(full);
-    return full;
-  }
-
   useEffect(() => {
-    // Se a rede estiver lenta, mantém o perfil local em vez de exibir um falso logout.
+    let active = true;
+    let profileTask: ReturnType<typeof setTimeout> | undefined;
     const timeout = setTimeout(() => {
-      const cached = loadCachedProfile();
-      if (cached) setCurrentUser(cached);
+      if (!active || blockedAfterLogout.current) return;
+      const cached = hasLocalAuthSession() ? loadCachedProfile() : null;
+      if (cached && !activeUserId.current) { activeUserId.current = cached.id; setCurrentUser(cached); }
       setAuthLoading(false);
-    }, 5000);
-
-    supabase.auth.getSession().then(async ({ data: { session } }) => {
-      clearTimeout(timeout);
-      if (session?.user) {
-        // Perfil em cache → entra na hora, sem esperar a rede (essencial offline)
-        const cached = loadCachedProfile();
-        if (cached && cached.id === session.user.id) {
-          setCurrentUser(cached);
-          setAuthLoading(false);
-          if (navigator.onLine) {
-            // Atualiza o perfil em background; null (falha) mantém o cacheado
-            loadUserProfile(session.user.id, session.user.email ?? '')
-              .then((p) => { if (p) setCurrentUser(p); })
-              .catch(() => {});
-          }
-          return;
-        }
-        const profile = await loadUserProfile(session.user.id, session.user.email ?? '').catch(() => null);
-        setCurrentUser(profile ?? {
-          id: session.user.id,
-          name: session.user.email?.split('@')[0] ?? 'Usuário',
-          email: session.user.email ?? '',
-          color: '#3b82f6',
-          initials: (session.user.email ?? 'US').slice(0, 2).toUpperCase(),
-        });
-      }
-      setAuthLoading(false);
-    }).catch(() => {
-      clearTimeout(timeout);
-      setAuthLoading(false);
-    });
+    }, 4_000);
 
     const { data: { subscription } } = supabase.auth.onAuthStateChange((event, session) => {
-      // CRÍTICO: nunca fazer queries Supabase DIRETO no callback — causa deadlock.
-      // O signInWithPassword retém o lock interno de auth e espera este callback
-      // terminar antes de prosseguir. Se fizermos uma query aqui, ela trava esperando
-      // o mesmo lock. Solução: deferir para fora do callback com setTimeout(fn, 0).
-      if (session?.user) {
-        // Set imediato para tirar a tela de login — PREFERIR o perfil cacheado:
-        // ele preserva allowedCategories (o fallback genérico não tem restrição
-        // e vazaria categorias quando a busca de rede falhar offline)
-        const cached = loadCachedProfile();
-        const immediateUser: User = (cached && cached.id === session.user.id) ? cached : {
-          id: session.user.id,
-          name: session.user.email?.split('@')[0] ?? 'Usuário',
-          email: session.user.email ?? '',
-          color: '#3b82f6',
-          initials: (session.user.email ?? 'US').slice(0, 2).toUpperCase(),
-        };
-        setCurrentUser(immediateUser);
+      if (!active || blockedAfterLogout.current) return;
+      if (event === 'INITIAL_SESSION') clearTimeout(timeout);
+      if (!session?.user) {
+        if (event === 'SIGNED_OUT' || (event === 'INITIAL_SESSION' && !hasLocalAuthSession())) {
+          activeUserId.current = null;
+          clearCachedProfile();
+          setCurrentUser(null);
+        } else if (event === 'INITIAL_SESSION') {
+          const cached = loadCachedProfile();
+          if (cached) { activeUserId.current = cached.id; setCurrentUser(cached); }
+        }
         setAuthLoading(false);
-
-        // Depois, fora do lock, busca o perfil completo.
-        // null (perfil não carregou / sem rede) NÃO sobrescreve o atual.
-        setTimeout(async () => {
-          try {
-            const profile = await loadUserProfile(session.user.id, session.user.email ?? '');
-            if (profile) setCurrentUser(profile);
-          } catch (err) {
-            console.error('Falha ao carregar perfil:', err);
-          }
-        }, 0);
-      } else if (event === 'SIGNED_OUT') {
-        // Só limpa o usuário em um logout real. Eventos transitórios sem sessão
-        // não devem expulsar o usuário, especialmente em conexões móveis lentas.
-        clearCachedProfile();
-        setCurrentUser(null);
+        return;
       }
-    });
+      const person = session.user;
+      if (event === 'TOKEN_REFRESHED' && activeUserId.current === person.id) return;
+      activeUserId.current = person.id;
+      const cached = loadCachedProfile();
+      const email = person.email ?? '';
+      setCurrentUser(cached?.id === person.id ? cached : {
+        id: person.id, name: email.split('@')[0] || 'Usuário', email,
+        color: '#3b82f6', initials: (email || 'US').slice(0, 2).toUpperCase(),
+      });
+      setAuthLoading(false);
 
-    return () => { clearTimeout(timeout); subscription.unsubscribe(); };
+      // Leave the SDK auth lock before reading the profile.
+      clearTimeout(profileTask);
+      profileTask = setTimeout(async () => {
+        try {
+          const profile = await db.getUserProfile(person.id);
+          if (profile && active && !blockedAfterLogout.current && activeUserId.current === person.id) {
+            const full = { ...profile, email };
+            saveCachedProfile(full);
+            setCurrentUser(full);
+          }
+        } catch { /* Keep the authenticated session and cached profile. */ }
+      }, 0);
+    });
+    return () => { active = false; clearTimeout(timeout); clearTimeout(profileTask); subscription.unsubscribe(); };
   }, []);
+
+  const handleLogout = async () => {
+    if (loggingOut.current) return;
+    loggingOut.current = true;
+    blockedAfterLogout.current = true;
+    activeUserId.current = null;
+    setCurrentUser(null);
+    setAuthLoading(true);
+    clearCachedProfile();
+    try {
+      if (navigator.onLine) await waitForAuth(supabase.auth.signOut({ scope: 'local' }));
+    } catch { /* A server without connectivity cannot revoke the token immediately. */ }
+    finally {
+      clearLocalAuthSession();
+      clearCachedProfile();
+      setAuthLoading(false);
+      loggingOut.current = false;
+    }
+  };
 
   if (authLoading) {
     return (
@@ -4093,11 +4090,11 @@ export default function App() {
       <AnimatePresence mode="wait">
         {!currentUser ? (
           <motion.div key="login" initial={{ opacity: 0 }} animate={{ opacity: 1 }} exit={{ opacity: 0 }}>
-            <LoginScreen />
+            <LoginScreen onAttempt={() => { blockedAfterLogout.current = false; }} />
           </motion.div>
         ) : (
           <motion.div key="app" initial={{ opacity: 0 }} animate={{ opacity: 1 }} exit={{ opacity: 0 }}>
-            <DashboardScreen user={currentUser} onLogout={() => supabase.auth.signOut()} onProfileUpdate={setCurrentUser} theme={theme} onToggleTheme={toggleTheme} />
+            <DashboardScreen user={currentUser} onLogout={handleLogout} onProfileUpdate={setCurrentUser} theme={theme} onToggleTheme={toggleTheme} />
           </motion.div>
         )}
       </AnimatePresence>
