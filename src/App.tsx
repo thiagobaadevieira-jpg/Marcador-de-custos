@@ -1,6 +1,6 @@
 import React, { useState, useMemo, useRef, useEffect, useCallback, memo } from "react";
 import { motion, AnimatePresence } from "@/src/lib/motion-stub";
-import { DollarSign, Bell, Plus, Zap, LayoutDashboard, CalendarDays, ArrowLeft, ChevronRight, List, LogOut, Search, Filter, Camera, X, ChevronDown, Settings, Trash2, Menu, Edit2, AlertCircle, Download, User as UserIcon, Check, Sun, Moon } from "lucide-react";
+import { DollarSign, Bell, Plus, Zap, LayoutDashboard, CalendarDays, ArrowLeft, ChevronRight, List, LogOut, Search, Filter, Camera, X, ChevronDown, Settings, Trash2, Menu, Edit2, AlertCircle, Download, User as UserIcon, Check, Sun, Moon, RefreshCw } from "lucide-react";
 import { cn, formatCurrency } from "@/src/lib/utils";
 import { User, Expense } from "@/src/types";
 import { supabase } from "@/src/lib/supabase";
@@ -2401,10 +2401,12 @@ const DashboardScreen = ({ user, onLogout, onProfileUpdate, theme, onToggleTheme
   const [users, setUsers] = useState<User[]>(bootSnap?.users?.length ? bootSnap.users : [user]);
   const [dataLoading, setDataLoading] = useState(!bootSnap);
   const [dataError, setDataError] = useState<string | null>(null);
+  const savedDuringLoad = useRef(new Map<string, Expense>());
+  const syncPendingRef = useRef<() => void>(() => {});
 
   // Mescla os pendentes da fila offline nos dados hidratados
   useEffect(() => {
-    getQueuedAsExpenses().then(q => {
+    getQueuedAsExpenses(user.id).then(q => {
       if (q.length) {
         setExpenses(prev => [...q.filter(x => !prev.some(p => p.id === x.id)), ...prev]);
       }
@@ -2414,15 +2416,25 @@ const DashboardScreen = ({ user, onLogout, onProfileUpdate, theme, onToggleTheme
   const loadData = () => {
     if (!bootSnap) setDataLoading(true); // spinner só na primeira vez, sem cache
     setDataError(null);
-    Promise.all([db.getExpenses(), db.getCategories(), db.getUsers(), db.getAppSettings(), getQueuedAsExpenses()])
-      .then(([exps, cats, usrs, settings, queued]) => {
-        setExpenses([...queued, ...exps]);
-        setCategories(cats);
-        setUsers(usrs.length ? usrs : [user]);
-        setNotificationTitle(settings.notificationTitle);
-        setNotificationMessage(settings.notificationMessage);
-        saveSnapshot(exps, cats, usrs.length ? usrs : [user]);
-      })
+    const currentExpenses = () => db.getExpenses();
+    void db.getAppSettings().then(settings => {
+      setNotificationTitle(settings.notificationTitle);
+      setNotificationMessage(settings.notificationMessage);
+    }).catch(console.error);
+    const freshUsers = db.getUsers().then(usrs => {
+      const visible = usrs.length ? usrs : [user];
+      setUsers(visible);
+      return visible;
+    }).catch(() => bootSnap?.users ?? [user]);
+    const freshCategories = db.getCategories().then(cats => {
+      setCategories(cats);
+      return cats;
+    }).catch(() => bootSnap?.categories ?? []);
+    currentExpenses().then(exps => {
+      const serverIds = new Set(exps.map(e => e.id));
+      setExpenses(prev => [...prev.filter(e => (e.pending || savedDuringLoad.current.has(e.id)) && !serverIds.has(e.id)), ...exps]);
+      void Promise.all([freshCategories, freshUsers]).then(([cats, usrs]) => saveSnapshot(exps, cats, usrs));
+    })
       .catch((err) => {
         console.error(err);
         // Sem rede: mantém o que já está na tela (snapshot); erro só sem nenhum dado
@@ -2447,6 +2459,11 @@ const DashboardScreen = ({ user, onLogout, onProfileUpdate, theme, onToggleTheme
   const [isExportOpen, setIsExportOpen] = useState(false);
   const [isNotificationsOpen, setIsNotificationsOpen] = useState(false);
   const [isProfileOpen, setIsProfileOpen] = useState(false);
+  const [refreshing, setRefreshing] = useState(false);
+  const [refreshError, setRefreshError] = useState("");
+  const [pullDistance, setPullDistance] = useState(0);
+  const refreshInFlight = useRef(false);
+  const swipeStart = useRef<{ x: number; y: number; canRefresh: boolean } | null>(null);
   
   const [notificationsEnabled, setNotificationsEnabled] = useState(() => {
     return localStorage.getItem('notifications_enabled') === 'true';
@@ -2570,8 +2587,14 @@ const DashboardScreen = ({ user, onLogout, onProfileUpdate, theme, onToggleTheme
         const synced = await flushQueue(user.id);
         if (synced > 0) {
           // Troca os itens offline pelos registros reais do servidor
-          const [fresh, queued] = await Promise.all([db.getExpenses(), getQueuedAsExpenses()]);
-          setExpenses([...queued, ...fresh]);
+          const [fresh, queued] = await Promise.all([db.getExpenses(), getQueuedAsExpenses(user.id)]);
+          const serverIds = new Set(fresh.map(e => e.id));
+          setExpenses(prev => {
+            const merged = new Map(fresh.map(e => [e.id, e]));
+            for (const e of queued) if (!serverIds.has(e.id)) merged.set(e.id, e);
+            for (const e of prev) if (!merged.has(e.id) && savedDuringLoad.current.has(e.id)) merged.set(e.id, e);
+            return [...merged.values()];
+          });
         }
       } catch {
         // A fila permanece no aparelho e será tentada novamente abaixo.
@@ -2580,11 +2603,20 @@ const DashboardScreen = ({ user, onLogout, onProfileUpdate, theme, onToggleTheme
       }
     };
 
+    syncPendingRef.current = () => { void syncPending(); };
     void syncPending();
+    window.addEventListener('focus', syncPendingRef.current);
+    const onVisible = () => { if (document.visibilityState === 'visible') void syncPending(); };
+    document.addEventListener('visibilitychange', onVisible);
     // navigator.onLine nem sempre muda quando o Wi-Fi está conectado sem
     // internet. A tentativa periódica cobre esse caso sem prender a tela.
     const retryTimer = window.setInterval(() => { void syncPending(); }, 30_000);
-    return () => window.clearInterval(retryTimer);
+    return () => {
+      window.clearInterval(retryTimer);
+      window.removeEventListener('focus', syncPendingRef.current);
+      document.removeEventListener('visibilitychange', onVisible);
+      syncPendingRef.current = () => {};
+    };
   }, [isOnline, user.id]);
 
   // Esconde header ao rolar para baixo, só volta quando chega no topo
@@ -2626,9 +2658,10 @@ const DashboardScreen = ({ user, onLogout, onProfileUpdate, theme, onToggleTheme
       return;
     }
 
+    const requestId = crypto.randomUUID();
     const enqueue = async () => {
       const { attachmentUrl: _drop, ...rest } = expenseData;
-      const tempId = await queueExpense({ ...rest, userId: user.id });
+      const tempId = await queueExpense({ ...rest, userId: user.id }, requestId);
       const local: Expense = {
         ...rest,
         id: tempId,
@@ -2638,6 +2671,7 @@ const DashboardScreen = ({ user, onLogout, onProfileUpdate, theme, onToggleTheme
         pending: true,
       };
       setExpenses(prev => [local, ...prev]);
+      if (navigator.onLine) syncPendingRef.current();
     };
 
     if (!navigator.onLine) {
@@ -2647,8 +2681,9 @@ const DashboardScreen = ({ user, onLogout, onProfileUpdate, theme, onToggleTheme
     }
 
     try {
-      const created = await db.createExpense({ ...expenseData, userId: user.id });
-      setExpenses(prev => [created, ...prev]);
+      const created = await db.createExpense({ ...expenseData, userId: user.id }, requestId);
+      savedDuringLoad.current.set(created.id, created);
+      setExpenses(prev => [created, ...prev.filter(e => e.id !== created.id)]);
     } catch (error) {
       console.error('Falha ao cadastrar lançamento:', error);
       // Só coloca na fila quando a falha é transitória. Erros de RLS, schema ou
@@ -2995,17 +3030,60 @@ const DashboardScreen = ({ user, onLogout, onProfileUpdate, theme, onToggleTheme
     );
   }
 
+  const refreshApp = async () => {
+    if (refreshInFlight.current) return;
+    refreshInFlight.current = true;
+    setRefreshing(true);
+    setRefreshError("");
+    const controller = new AbortController();
+    const timer = window.setTimeout(() => controller.abort(), 4_500);
+    try {
+      const nextUrl = new URL(window.location.href);
+      nextUrl.searchParams.set("app_refresh", String(Date.now()));
+      // Check that a fresh shell is reachable before leaving the current screen.
+      const response = await fetch(nextUrl, { cache: "no-store", signal: controller.signal });
+      if (!response.ok || !response.headers.get("content-type")?.includes("text/html")) throw new Error("App shell unavailable");
+      await response.text();
+      if ("serviceWorker" in navigator) {
+        void navigator.serviceWorker.getRegistration().then(reg => reg?.update()).catch(() => {});
+      }
+      window.location.replace(nextUrl);
+    } catch {
+      refreshInFlight.current = false;
+      setRefreshing(false);
+      setRefreshError("Não consegui buscar a versão mais recente agora. Seus lançamentos foram preservados.");
+    } finally {
+      window.clearTimeout(timer);
+    }
+  };
+
   const handleSwipeStart = (e: React.TouchEvent) => {
     const t = e.touches[0];
-    (e.currentTarget as any)._swipeX = t.clientX;
-    (e.currentTarget as any)._swipeY = t.clientY;
+    if (e.touches.length !== 1 || isQuickModalOpen || isModalOpen || isProfileOpen || isSettingsOpen || isExportOpen || isNotificationsOpen || selectedExpense || expenseToDelete) { swipeStart.current = null; return; }
+    const inputTarget = (e.target as HTMLElement).closest("button, a, input, textarea, select, [contenteditable]");
+    swipeStart.current = { x: t.clientX, y: t.clientY, canRefresh: window.scrollY <= 1 && !inputTarget };
+  };
+
+  const handleSwipeMove = (e: React.TouchEvent) => {
+    const start = swipeStart.current;
+    if (!start?.canRefresh || refreshing || e.touches.length !== 1) return;
+    const dy = e.touches[0].clientY - start.y;
+    const dx = Math.abs(e.touches[0].clientX - start.x);
+    setPullDistance(dy > 12 && dy > dx * 1.5 ? Math.min(dy, 104) : 0);
   };
 
   const handleSwipeEnd = (e: React.TouchEvent) => {
-    const el = e.currentTarget as any;
-    const dx = e.changedTouches[0].clientX - el._swipeX;
-    const dy = Math.abs(e.changedTouches[0].clientY - el._swipeY);
-    if (Math.abs(dx) > 60 && dy < 80) {
+    const start = swipeStart.current;
+    swipeStart.current = null;
+    setPullDistance(0);
+    if (!start || e.changedTouches.length !== 1) return;
+    const dx = e.changedTouches[0].clientX - start.x;
+    const dy = e.changedTouches[0].clientY - start.y;
+    if (start.canRefresh && window.scrollY <= 1 && dy >= 74 && dy > Math.abs(dx) * 1.5) {
+      void refreshApp();
+      return;
+    }
+    if (Math.abs(dx) > 60 && Math.abs(dy) < 80) {
       const views: Array<'overview' | 'month' | 'list'> = ['overview', 'month', 'list'];
       const currentIndex = views.indexOf(view);
       if (dx < 0 && currentIndex < views.length - 1) setView(views[currentIndex + 1]);
@@ -3017,7 +3095,9 @@ const DashboardScreen = ({ user, onLogout, onProfileUpdate, theme, onToggleTheme
     <div
       className="pb-32 pt-0 min-h-screen"
       onTouchStart={handleSwipeStart}
+      onTouchMove={handleSwipeMove}
       onTouchEnd={handleSwipeEnd}
+      onTouchCancel={() => { swipeStart.current = null; setPullDistance(0); }}
     >
       {/* Header */}
       <header className={`fixed top-0 inset-x-0 glass border-b border-white/5 px-6 py-5 flex items-center justify-between z-[80] backdrop-blur-lg transition-transform duration-300 ${headerVisible ? 'translate-y-0' : '-translate-y-full'}`}>
@@ -3031,6 +3111,11 @@ const DashboardScreen = ({ user, onLogout, onProfileUpdate, theme, onToggleTheme
         </div>
         
         <div className="flex items-center gap-3 relative" ref={menuRef}>
+          <button type="button" onClick={refreshApp} disabled={refreshing}
+            aria-label="Atualizar app" title="Atualizar app"
+            className="p-2.5 glass rounded-xl disabled:opacity-50">
+            <RefreshCw className={cn("w-5 h-5", refreshing && "animate-spin")} aria-hidden="true" />
+          </button>
           <button
             type="button"
             onClick={() => setIsMenuOpen(!isMenuOpen)}
@@ -3111,6 +3196,12 @@ const DashboardScreen = ({ user, onLogout, onProfileUpdate, theme, onToggleTheme
           )}
         </div>
       </header>
+
+      {(pullDistance > 0 || refreshing || refreshError) && (
+        <div role="status" className="fixed top-[76px] left-1/2 -translate-x-1/2 z-[86] glass rounded-2xl py-2 px-4 w-max max-w-[90vw] text-center text-xs font-bold">
+          {refreshError || (refreshing ? "Atualizando..." : pullDistance >= 74 ? "Solte para atualizar" : "Puxe para atualizar")}
+        </div>
+      )}
 
       {!isOnline && (
         <div className="fixed top-0 inset-x-0 z-[85] mt-[72px] bg-amber-500/15 border-b border-amber-500/20 backdrop-blur-lg px-6 py-2 text-center">
@@ -3966,6 +4057,7 @@ export default function App() {
           initials: (session.user.email ?? 'US').slice(0, 2).toUpperCase(),
         };
         setCurrentUser(immediateUser);
+        setAuthLoading(false);
 
         // Depois, fora do lock, busca o perfil completo.
         // null (perfil não carregou / sem rede) NÃO sobrescreve o atual.

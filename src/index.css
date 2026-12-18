@@ -135,3 +135,6 @@
     box-shadow: 0 20px 40px -12px rgba(15, 23, 42, 0.2);
   }
 }
+
+/* Keep the installed app refresh gesture from competing with browser overscroll. */
+html, body { overscroll-behavior-y: none; }

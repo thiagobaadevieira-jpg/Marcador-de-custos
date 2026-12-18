@@ -9,6 +9,7 @@ const STORE = 'pending-expenses';
 
 export type QueuedExpense = {
   tempId: string;
+  requestId?: string;
   data: Omit<Expense, 'id' | 'createdAt' | 'attachmentUrl' | 'pending'>;
   createdAt: string;
 };
@@ -21,24 +22,29 @@ function openDB(): Promise<IDBDatabase> {
         req.result.createObjectStore(STORE, { keyPath: 'tempId' });
       }
     };
-    req.onsuccess = () => resolve(req.result);
-    req.onerror = () => reject(req.error);
+    const timeout = setTimeout(() => reject(new Error("Armazenamento local indisponível.")), 2_000);
+    req.onsuccess = () => { clearTimeout(timeout); resolve(req.result); };
+    req.onerror = () => { clearTimeout(timeout); reject(req.error); };
+    req.onblocked = () => { clearTimeout(timeout); reject(new Error("Armazenamento local bloqueado.")); };
   });
 }
 
 export async function queueExpense(
-  data: QueuedExpense['data']
+  data: QueuedExpense['data'],
+  requestId?: string
 ): Promise<string> {
-  const tempId = `offline-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+  const tempId = requestId ?? crypto.randomUUID();
   const idb = await openDB();
   await new Promise<void>((resolve, reject) => {
     const tx = idb.transaction(STORE, 'readwrite');
     tx.objectStore(STORE).put({
       tempId,
+      requestId: requestId ?? tempId,
       data,
       createdAt: new Date().toISOString(),
     } satisfies QueuedExpense);
     tx.oncomplete = () => resolve();
+    tx.onabort = () => reject(tx.error ?? new Error("Não foi possível salvar neste aparelho."));
     tx.onerror = () => reject(tx.error);
   });
   return tempId;
@@ -73,7 +79,8 @@ export async function flushQueue(userId: string): Promise<number> {
   let synced = 0;
   for (const item of queued) {
     try {
-      await db.createExpense({ ...item.data, userId });
+      if (item.data.userId !== userId) continue;
+      await db.createExpense(item.data, item.requestId);
       await removeQueued(item.tempId);
       synced++;
     } catch {
@@ -84,10 +91,10 @@ export async function flushQueue(userId: string): Promise<number> {
 }
 
 /** Itens da fila convertidos para Expense exibível (badge "Pendente"). */
-export async function getQueuedAsExpenses(): Promise<Expense[]> {
+export async function getQueuedAsExpenses(userId: string): Promise<Expense[]> {
   try {
     const queued = await getQueued();
-    return queued.map((q) => ({
+    return queued.filter(q => q.data.userId === userId).map((q) => ({
       ...q.data,
       id: q.tempId,
       createdAt: q.createdAt,

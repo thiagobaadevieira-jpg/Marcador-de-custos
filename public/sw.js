@@ -1,11 +1,11 @@
-const CACHE_NAME = 'controle-gastos-v5';
+const CACHE_NAME = 'controle-gastos-v6';
 
 // Extrai os caminhos /assets/*.js|css do HTML e cacheia (nomes têm hash do build)
 async function cacheShellAssets(cache, html) {
   const assets = [...html.matchAll(/(?:src|href)="(\/assets\/[^"]+)"/g)].map((m) => m[1]);
   await Promise.all(
     [...new Set(assets)].map((url) =>
-      cache.match(url).then((hit) => (hit ? null : cache.add(url).catch(() => {})))
+      cache.match(url).then((hit) => (hit ? null : cache.add(url)))
     )
   );
 }
@@ -47,20 +47,19 @@ self.addEventListener('install', (event) => {
   event.waitUntil(
     (async () => {
       const cache = await caches.open(CACHE_NAME);
-      const res = await fetch('/');
-      if (res && res.status === 200) {
-        await cache.put('/', res.clone());
-        await cacheShellAssets(cache, await res.text());
-      }
-    })().catch(() => {}) // rede instável não pode impedir a instalação
+      const res = await fetch('/', { cache: 'no-store' });
+      if (!res.ok) throw new Error('App shell unavailable');
+      await cacheShellAssets(cache, await res.clone().text());
+      await cache.put('/', res);
+      await self.skipWaiting();
+    })()
   );
-  self.skipWaiting();
 });
 
 self.addEventListener('activate', (event) => {
   event.waitUntil(
     caches.keys().then((keys) =>
-      Promise.all(keys.map((key) => key !== CACHE_NAME && caches.delete(key)))
+      Promise.all(keys.map((key) => key.startsWith('controle-gastos-') && key !== CACHE_NAME && caches.delete(key)))
     )
   );
   self.clients.claim();
@@ -69,22 +68,34 @@ self.addEventListener('activate', (event) => {
 self.addEventListener('fetch', (event) => {
   const { request } = event;
   if (request.method !== 'GET' || !request.url.startsWith(self.location.origin)) return;
+  const explicitRefresh = new URL(request.url).searchParams.has('app_refresh');
+  if (explicitRefresh && request.mode !== 'navigate') return;
   if (request.mode === 'navigate' || request.url.endsWith('.html')) {
-    // Network-first; sucesso atualiza HTML + assets no cache, falha cai no cache
-    event.respondWith(
-      fetch(request)
-        .then((response) => {
-          if (response && response.status === 200) {
-            const toCache = response.clone();
-            caches.open(CACHE_NAME).then(async (cache) => {
-              await cache.put('/', toCache.clone());
-              cacheShellAssets(cache, await toCache.text()).catch(() => {});
-            });
-          }
-          return response;
-        })
-        .catch(() => caches.match('/'))
-    );
+    const network = (explicitRefresh ? fetch(request, { cache: 'no-store' }) : fetch(request)).then(response => {
+      if (!response.ok) throw new Error('App shell unavailable');
+      return response;
+    });
+    // Keep the cached launch fast while refreshing the build for the next open.
+    event.waitUntil(network.then(async response => {
+      const copy = response.clone();
+      const cache = await caches.open(CACHE_NAME);
+      await cacheShellAssets(cache, await copy.clone().text());
+      await cache.put('/', copy);
+    }).catch(() => {}));
+    event.respondWith((async () => {
+      const cached = await caches.match('/');
+      if (!cached) return network.catch(() => Response.error());
+      let timer;
+      try {
+        return await Promise.race([network, new Promise(resolve => {
+          timer = setTimeout(() => resolve(cached), explicitRefresh ? 4500 : 900);
+        })]);
+      } catch {
+        return cached;
+      } finally {
+        clearTimeout(timer);
+      }
+    })());
     return;
   }
   event.respondWith(

@@ -6,7 +6,8 @@ export type Category = { id?: string; name: string; color: string; initials: str
 // Uma conexão pode continuar sendo reportada como "online" pelo navegador
 // mesmo sem conseguir chegar ao Supabase (sinal fraco, DNS, portal cativo,
 // troca de rede etc.). Sem limite, o formulário ficava preso em "Salvando...".
-const SUPABASE_REQUEST_TIMEOUT_MS = 12_000;
+const SUPABASE_REQUEST_TIMEOUT_MS = 8_000;
+const EXPENSE_WRITE_TIMEOUT_MS = 3_000;
 
 export class SupabaseRequestTimeoutError extends Error {
   constructor() {
@@ -16,16 +17,17 @@ export class SupabaseRequestTimeoutError extends Error {
 }
 
 async function withSupabaseTimeout<T>(
-  request: (signal: AbortSignal) => Promise<T>
+  request: (signal: AbortSignal) => Promise<T>,
+  timeoutMs = SUPABASE_REQUEST_TIMEOUT_MS
 ): Promise<T> {
   const controller = new AbortController();
   let timeoutId: ReturnType<typeof setTimeout> | undefined;
   const requestPromise = Promise.resolve().then(() => request(controller.signal));
   const timeoutPromise = new Promise<never>((_, reject) => {
     timeoutId = setTimeout(() => {
+      reject(new SupabaseRequestTimeoutError());
       controller.abort();
-      reject(new ExpenseWriteTimeoutError());
-    }, SUPABASE_REQUEST_TIMEOUT_MS);
+    }, timeoutMs);
   });
 
   try {
@@ -66,11 +68,13 @@ export async function getExpenses(): Promise<Expense[]> {
 }
 
 export async function createExpense(
-  data: Omit<Expense, 'id' | 'createdAt'>
+  data: Omit<Expense, 'id' | 'createdAt'>,
+  requestId?: string
 ): Promise<Expense> {
   const { data: row, error } = await withSupabaseTimeout(async (signal) => supabase
     .from('expenses')
     .insert({
+      ...(requestId ? { id: requestId } : {}),
       user_id: data.userId,
       category: data.category,
       name: data.name,
@@ -80,7 +84,14 @@ export async function createExpense(
     })
     .select()
     .abortSignal(signal)
-    .single());
+    .single(), EXPENSE_WRITE_TIMEOUT_MS);
+  // A response can be lost after Postgres commits. Reuse the same primary key.
+  if (requestId && error?.code === '23505') {
+    const existing = await withSupabaseTimeout(async (signal) => supabase.from('expenses')
+      .select('*').eq('id', requestId).eq('user_id', data.userId).abortSignal(signal).maybeSingle(), EXPENSE_WRITE_TIMEOUT_MS);
+    if (existing.error) throw existing.error;
+    if (existing.data) return rowToExpense(existing.data);
+  }
   if (error) throw error;
   return rowToExpense(row);
 }
@@ -185,11 +196,12 @@ export async function getUsers(): Promise<User[]> {
 }
 
 export async function getUserProfile(userId: string): Promise<User | null> {
-  const { data, error } = await supabase
+  const { data, error } = await withSupabaseTimeout(async (signal) => supabase
     .from('user_profiles')
     .select('*')
     .eq('id', userId)
-    .single();
+    .abortSignal(signal)
+    .single(), 3_000);
   if (error || !data) return null;
   return {
     id: data.id as string,
